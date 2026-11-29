@@ -365,7 +365,7 @@ pub async fn santa_create(
             info!(
                 %guild_id,
                 user_id = %ctx.author().id,
-                event = event.label(),
+                event = %event.label(),
                 timestamp = ts,
                 reason = %msg,
                 "Rejected Secret Santa creation"
@@ -443,10 +443,10 @@ pub async fn santa_create(
         match create_event(&http, discord_guild, event, ts).await {
             Ok(event_id) => {
                 Guild::set_event_id(&db, &guild_id, event, event_id)?;
-                info!(%guild_id, label = event.label(), event_id, "Created Secret Santa event");
+                info!(%guild_id, label = %event.label(), event_id, "Created Secret Santa event");
             }
             Err(e) => {
-                error!(?e, %guild_id, label = event.label(), "Failed to create Secret Santa event");
+                error!(?e, %guild_id, label = %event.label(), "Failed to create Secret Santa event");
                 ctx.say(format!(
                     "Failed to create Discord event for Secret Santa {}: {e}",
                     event.label()
@@ -484,10 +484,13 @@ pub async fn santa_set_time(
 
     info!(%guild_id, user_id = %ctx.author().id, "Requested Secret Santa time update");
 
-    let db = ctx.data().db.clone();
-    let db = db.lock().await;
+    // Read the guild, then release the lock before any Discord requests
+    let found = {
+        let db = ctx.data().db.lock().await;
+        Guild::get(&db, &guild_id)?
+    };
 
-    let Some(mut guild) = Guild::get(&db, &guild_id)? else {
+    let Some(mut guild) = found else {
         info!(%guild_id, user_id = %ctx.author().id, "Tried to update Secret Santa times, but no event exists");
         let msg = "No Secret Santa event exists for this server! Run `/santa_create` first.";
         reply_private(ctx, msg).await?;
@@ -509,7 +512,7 @@ pub async fn santa_set_time(
             info!(
                 %guild_id,
                 user_id = %ctx.author().id,
-                event = event.label(),
+                event = %event.label(),
                 timestamp = ts,
                 reason = %msg,
                 "Rejected Secret Santa time"
@@ -615,27 +618,31 @@ pub async fn santa_set_time(
     // Write updated values to the DB.
     // Re-arm the automatic draw if the draw time changed.
     // Re-arm the reminder if the gift time or reminder window changed.
-    db.execute(
-        "UPDATE santa_guilds
-        SET draw_at = ?1,
+    // NOTE: This has a potential race condition if two admins run the command at the same time
+    {
+        let db = ctx.data().db.lock().await;
+        db.execute(
+            "UPDATE santa_guilds
+            SET draw_at = ?1,
             gift_at = ?2,
             auto_draw_attempted_at = CASE WHEN ?4 THEN NULL ELSE auto_draw_attempted_at END,
             reminder_hours = ?5,
             reminder_sent_at = CASE WHEN ?6 THEN NULL ELSE reminder_sent_at END,
             drawing_event_id = ?7,
             gifting_event_id = ?8
-        WHERE id = ?3",
-        (
-            &guild.drawing_time,
-            &guild.gifting_time,
-            &guild.id,
-            draw_at.is_some(),
-            guild.reminder_hours,
-            gift_at.is_some() || remind_hours.is_some(),
-            guild.drawing_event_id,
-            guild.gifting_event_id,
-        ),
-    )?;
+            WHERE id = ?3",
+            (
+                &guild.drawing_time,
+                &guild.gifting_time,
+                &guild.id,
+                draw_at.is_some(),
+                guild.reminder_hours,
+                gift_at.is_some() || remind_hours.is_some(),
+                guild.drawing_event_id,
+                guild.gifting_event_id,
+            ),
+        )?;
+    }
 
     let draw_display = guild.drawing_time.map_or_else(
         || "Not set".to_string(),
@@ -645,10 +652,10 @@ pub async fn santa_set_time(
         || "Not set".to_string(),
         |ts| format!("<t:{ts}:F> (<t:{ts}:R>)"),
     );
-    let reminder_display = if guild.reminder_hours == 0 {
-        "Off".to_string()
-    } else {
-        format!("{} hours before gift time", guild.reminder_hours)
+    let reminder_display = match guild.reminder_hours {
+        0 => "Off".to_string(),
+        1 => "1 hour before gift time".to_string(),
+        hours => format!("{hours} hours before gift time"),
     };
 
     let mut msg = format!(
@@ -766,7 +773,7 @@ async fn apply_time(
         match move_event(http, guild, id, ts).await {
             Ok(()) => return None,
             Err(e) => {
-                warn!(?e, guild_id = %guild, label, event_id = id, "Failed to move Secret Santa event, creating a new one");
+                warn!(?e, guild_id = %guild, %label, event_id = id, "Failed to move Secret Santa event, creating a new one");
                 note = Some(format!(
                     "The old Discord {label} event couldn't be moved, so I made a new one. You may want to delete the old one."
                 ));
@@ -777,12 +784,12 @@ async fn apply_time(
     // There's no event, or the old one couldn't be moved
     match create_event(http, guild, event, ts).await {
         Ok(new_id) => {
-            info!(guild_id = %guild, label, event_id = new_id, "Created Secret Santa event");
+            info!(guild_id = %guild, %label, event_id = new_id, "Created Secret Santa event");
             *event_id = Some(new_id);
             note
         }
         Err(e) => {
-            warn!(?e, guild_id = %guild, label, "Failed to create Secret Santa event");
+            warn!(?e, guild_id = %guild, %label, "Failed to create Secret Santa event");
             Some(format!("Couldn't create the Discord {label} event."))
         }
     }
@@ -953,17 +960,29 @@ pub async fn santa_delete(ctx: Context<'_>) -> Result<(), Error> {
     let discord_guild = ctx.guild_id().ok_or("Command must be used in a server")?;
     let guild_id = discord_guild.to_string();
 
-    let db = ctx.data().db.clone();
-    let db = db.lock().await;
-
     info!(
         %guild_id,
         user_id = %ctx.author().id,
         "Requested removal of Secret Santa event"
     );
 
-    // Fetch guild row
-    let Some(guild) = Guild::get(&db, &guild_id)? else {
+    // Read the guild, and everyone who needs the role removed.
+    // The lock is released at the end of this block, before any Discord requests.
+    let found = {
+        let db = ctx.data().db.lock().await;
+        Guild::get(&db, &guild_id)?
+            .map(|guild| -> rusqlite::Result<_> {
+                let user_ids = if guild.role_id.is_some() {
+                    participant_user_ids(&db, &guild_id)?
+                } else {
+                    Vec::new()
+                };
+                Ok((guild, user_ids))
+            })
+            .transpose()?
+    };
+
+    let Some((guild, user_ids)) = found else {
         info!(
             %guild_id,
             user_id = %ctx.author().id,
@@ -973,6 +992,9 @@ pub async fn santa_delete(ctx: Context<'_>) -> Result<(), Error> {
         reply_private(ctx, msg).await?;
         return Ok(());
     };
+
+    // Removing the role from everyone can take longer than Discord's 3-second limit
+    ctx.defer().await?;
 
     // Delete Discord scheduled events
     let http = ctx.serenity_context().http.clone();
@@ -989,29 +1011,30 @@ pub async fn santa_delete(ctx: Context<'_>) -> Result<(), Error> {
 
     // Take the Secret Santa role away from everyone before deleting the participants
     if let Some(role_id) = guild.role_id {
-        let user_ids = participant_user_ids(&db, &guild_id)?;
-        let total = user_ids.len();
-        let mut failed = 0;
-        for user_id in user_ids {
-            if let Err(e) = remove_santa_role(&http, discord_guild, user_id, role_id).await {
-                warn!(?e, %guild_id, user_id, role_id, "Failed to remove Secret Santa role");
-                failed += 1;
-            }
-        }
-        info!(%guild_id, role_id, removed = total - failed, failed, "Removed Secret Santa role from participants");
+        let failed = swap_santa_role(&http, discord_guild, &user_ids, Some(role_id), None).await;
+        info!(
+            %guild_id,
+            role_id,
+            removed = user_ids.len() - failed.len(),
+            failed = failed.len(),
+            "Removed Secret Santa role from participants"
+        );
     }
 
-    debug!(%guild_id, "Clearing Secret Santa rows from database");
-    // Delete rows from DB
-    db.execute("DELETE FROM santa_guilds WHERE guild_id = ?1", [&guild_id])?;
-    db.execute(
-        "DELETE FROM santa_assignments WHERE participant_id IN (SELECT id FROM santa_participants WHERE guild_id = ?1)",
-        [&guild_id],
-    )?;
-    db.execute(
-        "DELETE FROM santa_participants WHERE guild_id = ?1",
-        [&guild_id],
-    )?;
+    // Delete rows from the DB
+    {
+        let db = ctx.data().db.lock().await;
+        debug!(%guild_id, "Clearing Secret Santa rows from database");
+        db.execute("DELETE FROM santa_guilds WHERE guild_id = ?1", [&guild_id])?;
+        db.execute(
+            "DELETE FROM santa_assignments WHERE participant_id IN (SELECT id FROM santa_participants WHERE guild_id = ?1)",
+            [&guild_id],
+        )?;
+        db.execute(
+            "DELETE FROM santa_participants WHERE guild_id = ?1",
+            [&guild_id],
+        )?;
+    }
 
     ctx.say("Secret Santa event deleted successfully!").await?;
     info!(%guild_id, "Deleted Secret Santa event");
@@ -1543,7 +1566,7 @@ async fn send_assignment_dms(
                         ?e,
                         %guild_id,
                         user_id = giver_id,
-                        "Failed to DM participant their Secret Santa assignment"
+                        "Failed to send Secret Santa DM"
                     );
                     failed.push(giver_id);
                 } else {
@@ -1578,7 +1601,7 @@ fn failed_dm_report(failed: &[u64]) -> Option<String> {
         .join(", ");
 
     Some(format!(
-        "I couldn't DM {failed_list}. Run `/santa_my_giftee` in this server to see your giftee and turn on DMs from server members so you get reminders."
+        "I couldn't DM {failed_list}. Run `/santa_my_giftee` in this server to see your giftee, and turn on DMs from server members so you get reminders."
     ))
 }
 

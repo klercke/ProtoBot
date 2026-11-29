@@ -79,6 +79,13 @@ struct DueReminder {
     role_id: Option<u64>,
 }
 
+/// The giftee a Santa was assigned
+#[derive(Debug, PartialEq, Eq)]
+struct Giftee {
+    user_id: String,
+    steam: Option<String>,
+}
+
 /// Used to determine whether Secret Santa registrations can change in a server
 #[derive(Debug, PartialEq, Eq)]
 enum RegistrationState {
@@ -88,11 +95,34 @@ enum RegistrationState {
     PastDeadline,
 }
 
-/// The giftee a Santa was assigned
-#[derive(Debug, PartialEq, Eq)]
-struct Giftee {
-    user_id: String,
-    steam: Option<String>,
+/// The two Discord events a Secret Santa can have
+#[derive(Debug, Clone, Copy)]
+enum SantaEvent {
+    Drawing,
+    Gifting,
+}
+
+impl SantaEvent {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Drawing => "Secret Santa Drawing",
+            Self::Gifting => "Secret Santa Gifting",
+        }
+    }
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Drawing => "This is the deadline to sign up for Secret Santa. Santas will be assigned at this time.",
+            Self::Gifting => "This is the time you should schedule your Secret Santa gifts to be delivered.",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Drawing => "drawing",
+            Self::Gifting => "gifting",
+        }
+    }
 }
 
 impl Participant {
@@ -192,32 +222,23 @@ impl Guild {
         Ok(db.last_insert_rowid())
     }
 
-    fn set_draw_event(
+    /// Saves the Discord event ID for one of a server's Secret Santa events.
+    fn set_event_id(
         db: &rusqlite::Connection,
         guild_id: &str,
-        event_id: &str,
-    ) -> rusqlite::Result<i64> {
-        db.execute(
-            "UPDATE santa_guilds
-            SET drawing_event_id = ?1
-            WHERE guild_id = ?2",
-            (&event_id, &guild_id),
-        )?;
-        Ok(db.last_insert_rowid())
-    }
-
-    fn set_gift_event(
-        db: &rusqlite::Connection,
-        guild_id: &str,
-        event_id: &str,
-    ) -> rusqlite::Result<i64> {
-        db.execute(
-            "UPDATE santa_guilds
-            SET gifting_event_id = ?1
-            WHERE guild_id = ?2",
-            (&event_id, &guild_id),
-        )?;
-        Ok(db.last_insert_rowid())
+        event: SantaEvent,
+        event_id: u64,
+    ) -> rusqlite::Result<()> {
+        let sql = match event {
+            SantaEvent::Drawing => {
+                "UPDATE santa_guilds SET drawing_event_id = ?1 WHERE guild_id = ?2"
+            }
+            SantaEvent::Gifting => {
+                "UPDATE santa_guilds SET gifting_event_id = ?1 WHERE guild_id = ?2"
+            }
+        };
+        db.execute(sql, (event_id, guild_id))?;
+        Ok(())
     }
 
     /// Sets the budget and/or rules link for a server.
@@ -265,6 +286,31 @@ impl Guild {
     }
 }
 
+/// Checks a Secret Santa time before it's saved.
+/// Returns a message for the user if it's out of range or already past.
+fn validate_time(ts: i64, now: i64) -> Result<(), String> {
+    if event_start(ts).is_err() {
+        return Err("That timestamp is out of range. Use a Unix timestamp in seconds.".to_string());
+    }
+    if ts <= now {
+        return Err(format!(
+            "<t:{ts}:F> is in the past. Pick a time in the future."
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that gifts happen after the drawing.
+/// Passes if either time isn't set.
+fn validate_order(draw_at: Option<i64>, gift_at: Option<i64>) -> Result<(), String> {
+    match (draw_at, gift_at) {
+        (Some(draw), Some(gift)) if gift <= draw => {
+            Err("The gifting time has to be after the drawing time.".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Initialize a Secret Santa event in a server.
 #[poise::command(
     slash_command,
@@ -303,6 +349,35 @@ pub async fn santa_create(
     // Validate details before sending messages
     if let Err(msg) = validate_details(budget.as_deref(), rules_url.as_deref()) {
         info!(%guild_id, user_id = %ctx.author().id, reason = %msg, "Rejected Secret Santa creation");
+        let r = poise::CreateReply::default().content(msg).ephemeral(true);
+        ctx.send(r).await?;
+        return Ok(());
+    }
+
+    // Check times before creating anything
+    let now = Utc::now().timestamp();
+    for (event, time) in [
+        (SantaEvent::Drawing, draw_at),
+        (SantaEvent::Gifting, gift_at),
+    ] {
+        let Some(ts) = time else { continue };
+        if let Err(msg) = validate_time(ts, now) {
+            let msg = format!("Invalid {} time: {msg}", event.label());
+            info!(
+                %guild_id,
+                user_id = %ctx.author().id,
+                event = event.label(),
+                timestamp = ts,
+                reason = %msg,
+                "Rejected Secret Santa creation"
+            );
+            let r = poise::CreateReply::default().content(msg).ephemeral(true);
+            ctx.send(r).await?;
+            return Ok(());
+        }
+    }
+    if let Err(msg) = validate_order(draw_at, gift_at) {
+        info!(%guild_id, user_id = %ctx.author().id, draw_at, gift_at, "Rejected Secret Santa creation with gift time before draw time");
         let r = poise::CreateReply::default().content(msg).ephemeral(true);
         ctx.send(r).await?;
         return Ok(());
@@ -362,70 +437,22 @@ pub async fn santa_create(
     // Get HTTP to create events
     let http = ctx.serenity_context().http.clone();
 
-    // Create drawing event
-    if let Some(timestamp) = draw_at {
-        let event_time = chrono::Utc
-            .timestamp_opt(timestamp, 0)
-            .single()
-            .ok_or("Invalid drawing timestamp")?;
-        let event = CreateScheduledEvent::new(
-            serenity::ScheduledEventType::External,
-            "Secret Santa Drawing",
-            event_time,
-        );
-        let event = event.location("The North Pole");
-        let event = event.description("This is the deadline to sign up for Secret Santa. Santas will be assigned at this time.");
-        let event = event.end_time(event_time + Duration::minutes(5));
-
-        match serenity::Builder::execute(event, &http, discord_guild).await {
-            Ok(event) => {
-                let _r = Guild::set_draw_event(&db, &guild_id, &event.id.get().to_string());
-                info!(
-                    %guild_id,
-                    event_id = event.id.get(),
-                    "Created Secret Santa drawing event"
-                );
+    // Create the Discord events
+    for (event, time) in [
+        (SantaEvent::Drawing, draw_at),
+        (SantaEvent::Gifting, gift_at),
+    ] {
+        let Some(ts) = time else { continue };
+        match create_event(&http, discord_guild, event, ts).await {
+            Ok(event_id) => {
+                Guild::set_event_id(&db, &guild_id, event, event_id)?;
+                info!(%guild_id, label = event.label(), event_id, "Created Secret Santa event");
             }
             Err(e) => {
-                error!(?e, %guild_id, "Failed to create Secret Santa drawing event");
+                error!(?e, %guild_id, label = event.label(), "Failed to create Secret Santa event");
                 ctx.say(format!(
-                    "Failed to create Discord event for Secret Santa drawing: {e}"
-                ))
-                .await?;
-            }
-        }
-    }
-
-    // Create gifting event
-    if let Some(timestamp) = gift_at {
-        let event_time = chrono::Utc
-            .timestamp_opt(timestamp, 0)
-            .single()
-            .ok_or("Invalid gifting timestamp")?;
-        let event = CreateScheduledEvent::new(
-            serenity::ScheduledEventType::External,
-            "Secret Santa Gifting",
-            event_time,
-        );
-        let event = event.location("The North Pole");
-        let event = event.description(
-            "This is time you should schedule your Secret Santa gifts to be delivered.",
-        );
-        let event = event.end_time(event_time + Duration::minutes(5));
-
-        match serenity::Builder::execute(event, &http, discord_guild).await {
-            Ok(event) => {
-                let _r = Guild::set_gift_event(&db, &guild_id, &event.id.get().to_string());
-                info!(
-                    %guild_id,
-                    event_id = event.id.get(),
-                    "Created Secret Santa gifting event"
-                );
-            }
-            Err(e) => {
-                error!(?e, %guild_id, "Failed to create Secret Santa gifting event");
-                ctx.say(format!(
-                    "Failed to create Discord event for Secret Santa gifting: {e}"
+                    "Failed to create Discord event for Secret Santa {}: {e}",
+                    event.label()
                 ))
                 .await?;
             }
@@ -473,14 +500,39 @@ pub async fn santa_set_time(
         return Ok(());
     };
 
-    // Check for out-of-range timestamps before changing anything
-    for ts in [draw_at, gift_at].into_iter().flatten() {
-        if ts != 0 && event_start(ts).is_err() {
-            info!(%guild_id, user_id = %ctx.author().id, timestamp = ts, "Rejected Secret Santa time");
-            ctx.say("That timestamp is out of range. Use a Unix timestamp in seconds.")
-                .await?;
+    // Check times before changing anything.
+    // 0 clears a time, so it's skipped.
+    let now = Utc::now().timestamp();
+    for (event, time) in [
+        (SantaEvent::Drawing, draw_at),
+        (SantaEvent::Gifting, gift_at),
+    ] {
+        let Some(ts) = time.filter(|&ts| ts != 0) else {
+            continue;
+        };
+        if let Err(msg) = validate_time(ts, now) {
+            let msg = format!("Invalid {} time: {msg}", event.label());
+            info!(
+                %guild_id,
+                user_id = %ctx.author().id,
+                event = event.label(),
+                timestamp = ts,
+                reason = %msg,
+                "Rejected Secret Santa time"
+            );
+            ctx.say(msg).await?;
             return Ok(());
         }
+    }
+
+    // Compare the times as they'll be after this update.
+    // A new time wins over the saved one and 0 clears it.
+    let new_draw = draw_at.map_or(guild.drawing_time, |ts| (ts != 0).then_some(ts));
+    let new_gift = gift_at.map_or(guild.gifting_time, |ts| (ts != 0).then_some(ts));
+    if let Err(msg) = validate_order(new_draw, new_gift) {
+        info!(%guild_id, user_id = %ctx.author().id, draw_at = new_draw, gift_at = new_gift, "Rejected Secret Santa time with gift time before draw time");
+        ctx.say(msg).await?;
+        return Ok(());
     }
 
     // Check the reminder window before changing anything
@@ -517,9 +569,9 @@ pub async fn santa_set_time(
                 &http,
                 discord_guild,
                 &mut guild.drawing_time,
-                guild.drawing_event_id,
+                &mut guild.drawing_event_id,
                 ts,
-                "drawing",
+                SantaEvent::Drawing,
             )
             .await,
         );
@@ -544,9 +596,9 @@ pub async fn santa_set_time(
                 &http,
                 discord_guild,
                 &mut guild.gifting_time,
-                guild.gifting_event_id,
+                &mut guild.gifting_event_id,
                 ts,
-                "gifting",
+                SantaEvent::Gifting,
             )
             .await,
         );
@@ -571,12 +623,14 @@ pub async fn santa_set_time(
     // Re-arm the reminder if the gift time or reminder window changed.
     db.execute(
         "UPDATE santa_guilds
-         SET draw_at = ?1,
-             gift_at = ?2,
-             auto_draw_attempted_at = CASE WHEN ?4 THEN NULL ELSE auto_draw_attempted_at END,
-             reminder_hours = ?5,
-             reminder_sent_at = CASE WHEN ?6 THEN NULL ELSE reminder_sent_at END
-         WHERE id = ?3",
+        SET draw_at = ?1,
+            gift_at = ?2,
+            auto_draw_attempted_at = CASE WHEN ?4 THEN NULL ELSE auto_draw_attempted_at END,
+            reminder_hours = ?5,
+            reminder_sent_at = CASE WHEN ?6 THEN NULL ELSE reminder_sent_at END,
+            drawing_event_id = ?7,
+            gifting_event_id = ?8
+        WHERE id = ?3",
         (
             &guild.drawing_time,
             &guild.gifting_time,
@@ -584,6 +638,8 @@ pub async fn santa_set_time(
             draw_at.is_some(),
             guild.reminder_hours,
             gift_at.is_some() || remind_hours.is_some(),
+            guild.drawing_event_id,
+            guild.gifting_event_id,
         ),
     )?;
 
@@ -690,16 +746,19 @@ fn validate_details(budget: Option<&str>, rules_url: Option<&str>) -> Result<(),
     Ok(())
 }
 
-/// Sets or clears the time for a single Secret Santa event and moves its Discord event to match.
+/// Sets or clears the time for one Secret Santa event and keeps its Discord event in sync.
+/// Creates a new Discord event if there isn't one or if the old one can't be moved.
 /// Returns a note to be presented to the user when their attention is needed.
 async fn apply_time(
     http: &serenity::Http,
     guild: serenity::GuildId,
     time: &mut Option<i64>,
-    event_id: Option<u64>,
+    event_id: &mut Option<u64>,
     ts: i64,
-    label: &str,
+    event: SantaEvent,
 ) -> Option<String> {
+    let label = event.label();
+
     if ts == 0 {
         *time = None;
         return event_id.map(|_| {
@@ -710,14 +769,33 @@ async fn apply_time(
     }
 
     *time = Some(ts);
-    let Some(event_id) = event_id else {
-        return Some(format!("There's no Discord {label} event to update."));
-    };
-    if let Err(e) = move_event(http, guild, event_id, ts).await {
-        warn!(?e, guild_id = %guild, label, "Failed to move Secret Santa event");
-        return Some(format!("Couldn't update the Discord {label} event."));
+
+    // Move the existing event if there is one
+    let mut note = None;
+    if let Some(id) = *event_id {
+        match move_event(http, guild, id, ts).await {
+            Ok(()) => return None,
+            Err(e) => {
+                warn!(?e, guild_id = %guild, label, event_id = id, "Failed to move Secret Santa event, creating a new one");
+                note = Some(format!(
+                    "The old Discord {label} event couldn't be moved, so I made a new one. You may want to delete the old one."
+                ));
+            }
+        }
     }
-    None
+
+    // There's no event, or the old one couldn't be moved
+    match create_event(http, guild, event, ts).await {
+        Ok(new_id) => {
+            info!(guild_id = %guild, label, event_id = new_id, "Created Secret Santa event");
+            *event_id = Some(new_id);
+            note
+        }
+        Err(e) => {
+            warn!(?e, guild_id = %guild, label, "Failed to create Secret Santa event");
+            Some(format!("Couldn't create the Discord {label} event."))
+        }
+    }
 }
 
 /// Converts a Unix timestamp to an event start time.
@@ -727,6 +805,24 @@ fn event_start(timestamp: i64) -> Result<DateTime<Utc>, Error> {
         .timestamp_opt(timestamp, 0)
         .single()
         .ok_or("Invalid timestamp")?)
+}
+
+/// Creates a Discord scheduled event for a Secret Santa time and returns its ID.
+async fn create_event(
+    http: &serenity::Http,
+    guild: serenity::GuildId,
+    event: SantaEvent,
+    timestamp: i64,
+) -> Result<u64, Error> {
+    let start = event_start(timestamp)?;
+    let builder =
+        CreateScheduledEvent::new(serenity::ScheduledEventType::External, event.name(), start)
+            .location("The North Pole")
+            .description(event.description())
+            .end_time(start + Duration::minutes(5));
+
+    let created = serenity::Builder::execute(builder, http, guild).await?;
+    Ok(created.id.get())
 }
 
 /// Moves an existing Discord scheduled event to a new start time.
@@ -878,6 +974,11 @@ pub async fn santa_delete(ctx: Context<'_>) -> Result<(), Error> {
 
     // Fetch guild row
     let Some(guild) = Guild::get(&db, &guild_id)? else {
+        info!(
+            %guild_id,
+            user_id = %ctx.author().id,
+            "Tried to delete Secret Santa, but no event exists"
+        );
         ctx.say("No Secret Santa event exists for this server.")
             .await?;
         return Ok(());
@@ -943,6 +1044,11 @@ pub async fn santa_register(
     let steam_regex = Regex::new(r"^https?://steamcommunity\.com/(id|profiles)/[a-zA-Z0-9_-]+/?$")?;
 
     if !steam_regex.is_match(&steam_url) {
+        info!(
+            %guild_id,
+            %user_id,
+            "Rejected Secret Santa registration with an invalid Steam URL"
+        );
         ctx.say("Invalid Steam profile URL. It should look like `https://steamcommunity.com/id/yourname` or `https://steamcommunity.com/profiles/12345678901234567`")
             .await?;
         return Ok(());
@@ -957,8 +1063,9 @@ pub async fn santa_register(
         RegistrationState::Open => {}
         RegistrationState::NoEvent => {
             info!(
-                guild_id,
-                user_id, "User tried to register for Secret Santa, but no guild event exists"
+                %guild_id,
+                %user_id,
+                "User tried to register for Secret Santa, but no guild event exists"
             );
             ctx.say(
                 "No Secret Santa event exists in this server. Ask an admin to run `/santa_create`.",
@@ -968,8 +1075,9 @@ pub async fn santa_register(
         }
         RegistrationState::AlreadyDrawn => {
             info!(
-                guild_id,
-                user_id, "User tried to register for Secret Santa, but guild has already drawn"
+                %guild_id,
+                %user_id,
+                "User tried to register for Secret Santa, but guild has already drawn"
             );
             ctx.say("Sorry, your server has already drawn Secret Santas this year. Contact a server admin if you think this is a mistake.")
                 .await?;
@@ -977,8 +1085,9 @@ pub async fn santa_register(
         }
         RegistrationState::PastDeadline => {
             info!(
-                guild_id,
-                user_id, "User tried to register for Secret Santa, but guild registration deadline has already passed"
+                %guild_id,
+                %user_id,
+                "User tried to register for Secret Santa, but guild registration deadline has already passed"
             );
             ctx.say("Sorry, your server's Secret Santa registration deadline has passed. Contact a server admin if you think this is a mistake.")
                 .await?;
@@ -988,6 +1097,11 @@ pub async fn santa_register(
 
     // Check if user already registered
     if Participant::get(&db, &guild_id, &user_id)?.is_some() {
+        info!(
+            %guild_id,
+            %user_id,
+            "User tried to register for Secret Santa, but was already registered"
+        );
         ctx.say("You are already registered for Secret Santa in this server!")
             .await?;
         return Ok(());
@@ -1015,19 +1129,10 @@ pub async fn santa_register(
     if let Some(role_id) = role_id {
         match add_santa_role(ctx.http(), discord_guild, ctx.author().id.get(), role_id).await {
             Ok(()) => {
-                info!(
-                    role_id,
-                    guild_id, user_id, "Assigned Secret Santa role to user"
-                );
+                info!(%guild_id, %user_id, role_id, "Gave Secret Santa role to user");
             }
             Err(e) => {
-                warn!(
-                    role_id,
-                    guild_id,
-                    user_id,
-                    ?e,
-                    "Failed to assign Secret Santa role to user"
-                );
+                warn!(?e, %guild_id, %user_id, role_id, "Failed to give Secret Santa role to user");
                 let _ = write!(
                     msg,
                     "\n-# I couldn't give you the Secret Santa role. Please let an admin know."
@@ -1106,8 +1211,9 @@ pub async fn santa_unregister(ctx: Context<'_>) -> Result<(), Error> {
         RegistrationState::Open => {}
         RegistrationState::NoEvent => {
             info!(
-                guild_id,
-                user_id, "User tried to unregister from Secret Santa, but no guild event exists"
+                %guild_id,
+                %user_id,
+                "User tried to unregister from Secret Santa, but no guild event exists"
             );
             ctx.say("No Secret Santa event exists in this server, so there's nothing to leave.")
                 .await?;
@@ -1115,8 +1221,9 @@ pub async fn santa_unregister(ctx: Context<'_>) -> Result<(), Error> {
         }
         RegistrationState::AlreadyDrawn => {
             info!(
-                guild_id,
-                user_id, "User tried to unregister from Secret Santa, but guild has already drawn"
+                %guild_id,
+                %user_id,
+                "User tried to unregister from Secret Santa, but guild has already drawn"
             );
             ctx.say("Sorry, your server has already drawn Secret Santas this year. Contact a server admin if you need to withdraw from the event.")
                 .await?;
@@ -1124,8 +1231,9 @@ pub async fn santa_unregister(ctx: Context<'_>) -> Result<(), Error> {
         }
         RegistrationState::PastDeadline => {
             info!(
-                guild_id,
-                user_id, "User tried to unregister from Secret Santa, but guild registration deadline has already passed"
+                %guild_id,
+                %user_id,
+                "User tried to unregister from Secret Santa, but guild registration deadline has already passed"
             );
             ctx.say("Sorry, your server's Secret Santa registration deadline has passed. Contact a server admin if you need to withdraw from the event.")
                 .await?;
@@ -1227,6 +1335,11 @@ pub async fn santa_shuffle(
     .await??;
 
     if dm_info.is_empty() {
+        info!(
+            %guild_id,
+            user_id = %ctx.author().id,
+            "Rejected Secret Santa shuffle with too few participants"
+        );
         ctx.say("Not enough participants to shuffle Secret Santa (need at least 2).")
             .await?;
         return Ok(());
@@ -1599,16 +1712,13 @@ fn start_reminder(
 async fn announce(http: &serenity::Http, guild_id: &str, channel_id: Option<u64>, text: &str) {
     let Some(channel_id) = channel_id else {
         warn!(
-            guild_id,
+            %guild_id,
             "Tried to send a Secret Santa announcement in a guild that has no `channel_id`"
         );
         return;
     };
     if let Err(e) = serenity::ChannelId::new(channel_id).say(http, text).await {
-        warn!(
-            ?e,
-            guild_id, channel_id, "Could not send Secret Santa announcement"
-        );
+        warn!(?e, %guild_id, channel_id, "Could not send Secret Santa announcement");
     }
 }
 
@@ -1635,7 +1745,7 @@ async fn run_auto_draw(http: &serenity::Http, db: &Mutex<rusqlite::Connection>, 
     let dms = match result {
         Ok(dms) => dms,
         Err(e) => {
-            error!(?e, guild_id, "Automatic Secret Santa draw failed");
+            error!(?e, %guild_id, "Automatic Secret Santa draw failed");
             return;
         }
     };
@@ -2772,5 +2882,62 @@ mod tests {
     #[test]
     fn role_ping_skipped_without_role() {
         assert_eq!(with_role_ping(None, "Hello"), "Hello");
+    }
+
+    #[test]
+    fn set_event_id_stores_each_event() {
+        let conn = setup();
+
+        create_guild(&conn, None, None);
+        Guild::set_event_id(&conn, GUILD, SantaEvent::Drawing, 111).unwrap();
+        Guild::set_event_id(&conn, GUILD, SantaEvent::Gifting, 222).unwrap();
+
+        let g = Guild::get(&conn, GUILD).unwrap().unwrap();
+        assert_eq!(g.drawing_event_id, Some(111));
+        assert_eq!(g.gifting_event_id, Some(222));
+    }
+
+    #[test]
+    fn validate_time_accepts_future() {
+        let now = Utc::now().timestamp();
+        assert!(validate_time(now + 3600, now).is_ok());
+    }
+
+    #[test]
+    fn validate_time_rejects_past() {
+        let now = Utc::now().timestamp();
+        assert!(validate_time(now - 3600, now).is_err());
+    }
+
+    #[test]
+    fn validate_time_rejects_now() {
+        let now = Utc::now().timestamp();
+        assert!(validate_time(now, now).is_err());
+    }
+
+    #[test]
+    fn validate_time_rejects_out_of_range() {
+        assert!(validate_time(99_999_999_999_999, 0).is_err());
+    }
+
+    #[test]
+    fn validate_order_accepts_gift_after_draw() {
+        assert!(validate_order(Some(100), Some(200)).is_ok());
+    }
+
+    #[test]
+    fn validate_order_rejects_gift_before_draw() {
+        assert!(validate_order(Some(200), Some(100)).is_err());
+    }
+
+    #[test]
+    fn validate_order_rejects_same_time() {
+        assert!(validate_order(Some(100), Some(100)).is_err());
+    }
+
+    #[test]
+    fn validate_order_accepts_missing_time() {
+        assert!(validate_order(None, Some(100)).is_ok());
+        assert!(validate_order(Some(100), None).is_ok());
     }
 }

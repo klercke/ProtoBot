@@ -1317,13 +1317,22 @@ pub async fn santa_shuffle(
         return Ok(());
     }
 
-    // Get participants, shuffle, and assign giftees
+    // Get participants, shuffle, and assign giftees.
+    // Skip the gift reminder if its window has already started.
     let guild_id_clone = guild_id.clone();
-    let (dm_info, replaced) = tokio::task::spawn_blocking(move || {
-        let mut db = db.blocking_lock();
-        draw_assignments(&mut db, &guild_id_clone)
-    })
-    .await??;
+    let (dm_info, replaced, skipped) =
+        tokio::task::spawn_blocking(move || -> rusqlite::Result<_> {
+            let mut db = db.blocking_lock();
+            let (dms, replaced) = draw_assignments(&mut db, &guild_id_clone)?;
+            let skipped = !dms.is_empty()
+                && skip_started_reminder(&db, &guild_id_clone, Utc::now().timestamp())?;
+            Ok((dms, replaced, skipped))
+        })
+        .await??;
+
+    if skipped {
+        info!(%guild_id, "Skipped Secret Santa gift reminder because its window started before the shuffle");
+    }
 
     if dm_info.is_empty() {
         info!(
@@ -1638,6 +1647,7 @@ fn due_reminders(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<Du
 }
 
 /// Marks a guild's automatic draw as attempted, then draws its pairs.
+/// Skips the gift reminder if its window has already started.
 fn start_auto_draw(
     db: &mut rusqlite::Connection,
     guild_id: &str,
@@ -1651,6 +1661,11 @@ fn start_auto_draw(
     )?;
 
     let (dms, _) = draw_assignments(db, guild_id)?;
+
+    // Don't send a reminder right after the assignment DMs
+    if !dms.is_empty() && skip_started_reminder(db, guild_id, now)? {
+        info!(%guild_id, "Skipped Secret Santa gift reminder because its window started before the draw");
+    }
 
     Ok(dms)
 }
@@ -1693,6 +1708,27 @@ fn start_reminder(
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     Ok(dms)
+}
+
+/// Marks a guild's gift reminder as sent if its window has already started.
+/// Returns whether a reminder was skipped.
+fn skip_started_reminder(
+    db: &rusqlite::Connection,
+    guild_id: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let skipped = db.execute(
+        "UPDATE santa_guilds
+            SET reminder_sent_at = ?1
+        WHERE guild_id = ?2
+            AND gift_at IS NOT NULL
+            AND reminder_hours > 0
+            AND reminder_sent_at IS NULL
+            AND gift_at - reminder_hours * 3600 <= ?1",
+        (now, guild_id),
+    )?;
+
+    Ok(skipped > 0)
 }
 
 /// Posts a message to a guild's Secret Santa announcement channel if it has one.
@@ -2933,5 +2969,70 @@ mod tests {
     fn validate_order_accepts_missing_time() {
         assert!(validate_order(None, Some(100)).is_ok());
         assert!(validate_order(Some(100), None).is_ok());
+    }
+
+    #[test]
+    fn draw_inside_reminder_window_skips_reminder() {
+        let mut conn = setup();
+        let now = Utc::now().timestamp();
+
+        create_guild(&conn, Some(now - 60), Some(now + 3600));
+        add_participant(&conn, "1");
+        add_participant(&conn, "2");
+
+        start_auto_draw(&mut conn, GUILD, now).unwrap();
+
+        assert_eq!(
+            due_reminders(&conn, now).unwrap(),
+            Vec::<DueReminder>::new()
+        );
+    }
+
+    #[test]
+    fn draw_before_reminder_window_keeps_reminder() {
+        let mut conn = setup();
+        let now = Utc::now().timestamp();
+        let gift_at = now + 48 * 3600;
+
+        create_guild(&conn, Some(now - 60), Some(gift_at));
+        add_participant(&conn, "1");
+        add_participant(&conn, "2");
+
+        start_auto_draw(&mut conn, GUILD, now).unwrap();
+
+        let expected = [DueReminder {
+            guild_id: GUILD.to_string(),
+            channel_id: None,
+            gift_at,
+            role_id: None,
+        }];
+
+        // One hour before gifts, inside the default 24 hour window
+        assert_eq!(due_reminders(&conn, gift_at - 3600).unwrap(), expected);
+    }
+
+    #[test]
+    fn skip_reminder_ignores_reminders_turned_off() {
+        let mut conn = setup();
+        let now = Utc::now().timestamp();
+
+        drawn_guild(&mut conn, Some(now + 3600));
+        conn.execute(
+            "UPDATE santa_guilds SET reminder_hours = 0 WHERE guild_id = ?1",
+            [GUILD],
+        )
+        .unwrap();
+
+        assert!(!skip_started_reminder(&conn, GUILD, now).unwrap());
+    }
+
+    #[test]
+    fn skip_reminder_needs_gift_time() {
+        let mut conn = setup();
+        let now = Utc::now().timestamp();
+
+        drawn_guild(&mut conn, None);
+
+        assert!(!skip_started_reminder(&conn, GUILD, now).unwrap());
     }
 }

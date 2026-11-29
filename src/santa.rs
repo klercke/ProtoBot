@@ -31,8 +31,8 @@ struct Participant {
 /// Represents a Secret Santa assignment (SQLite table `santa_assignments`)
 #[derive(Debug)]
 struct Assignment {
-    participant_id: i64,
-    giftee_id: i64,
+    participant: i64,
+    giftee: i64,
 }
 
 /// Represents a Secret Santa guild (SQLite table `santa_guilds`)
@@ -65,8 +65,9 @@ struct AssignmentDm {
 /// A guild whose automatic Secret Santa draw is due
 #[derive(Debug, PartialEq, Eq)]
 struct DueDraw {
-    guild_id: String,
-    channel_id: Option<u64>,
+    guild: String,
+    channel: Option<u64>,
+    role: Option<u64>,
 }
 
 /// A guild whose Secret Santa gift reminders are due
@@ -75,6 +76,7 @@ struct DueReminder {
     guild_id: String,
     channel_id: Option<u64>,
     gift_at: i64,
+    role_id: Option<u64>,
 }
 
 /// Used to determine whether Secret Santa registrations can change in a server
@@ -136,7 +138,7 @@ impl Assignment {
         db.execute(
             "INSERT INTO santa_assignments (participant_id, giftee_id)
             VALUES (?1, ?2)",
-            (&a.participant_id, &a.giftee_id),
+            (&a.participant, &a.giftee),
         )?;
         Ok(())
     }
@@ -1379,8 +1381,8 @@ fn draw_assignments(
         Assignment::insert(
             &tx,
             &Assignment {
-                participant_id: giver.0,
-                giftee_id: giftee.0,
+                participant: giver.0,
+                giftee: giftee.0,
             },
         )?;
 
@@ -1474,7 +1476,7 @@ fn failed_dm_report(failed: &[u64]) -> Option<String> {
 fn due_draws(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<DueDraw>> {
     let mut stmt = db.prepare(
         r"
-        SELECT g.guild_id, g.announce_channel_id
+        SELECT g.guild_id, g.announce_channel_id, g.role_id
         FROM santa_guilds AS g
         WHERE g.draw_at IS NOT NULL
             AND g.draw_at <= ?1
@@ -1491,8 +1493,9 @@ fn due_draws(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<DueDra
     let due = stmt
         .query_map([now], |row| {
             Ok(DueDraw {
-                guild_id: row.get(0)?,
-                channel_id: row.get(1)?,
+                guild: row.get(0)?,
+                channel: row.get(1)?,
+                role: row.get(2)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1504,7 +1507,7 @@ fn due_draws(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<DueDra
 fn due_reminders(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<DueReminder>> {
     let mut stmt = db.prepare(
         r"
-            SELECT g.guild_id, g.announce_channel_id, g.gift_at
+            SELECT g.guild_id, g.announce_channel_id, g.gift_at, g.role_id
             FROM santa_guilds AS g
             WHERE g.gift_at IS NOT NULL
                 AND g.reminder_hours > 0
@@ -1526,6 +1529,7 @@ fn due_reminders(db: &rusqlite::Connection, now: i64) -> rusqlite::Result<Vec<Du
                 guild_id: row.get(0)?,
                 channel_id: row.get(1)?,
                 gift_at: row.get(2)?,
+                role_id: row.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1608,12 +1612,19 @@ async fn announce(http: &serenity::Http, guild_id: &str, channel_id: Option<u64>
     }
 }
 
+/// Puts a role mention in front of an announcement if the server has a Secret Santa role.
+fn with_role_ping(role_id: Option<u64>, text: &str) -> String {
+    role_id.map_or_else(|| text.to_string(), |id| format!("<@&{id}> {text}"))
+}
+
 /// Runs one guild's automatic Secret Santa draw and announces the result.
 async fn run_auto_draw(http: &serenity::Http, db: &Mutex<rusqlite::Connection>, due: DueDraw) {
     let DueDraw {
-        guild_id,
-        channel_id,
+        guild: guild_id,
+        channel: channel_id,
+        role: role_id,
     } = due;
+    info!(%guild_id, "Running automatic Secret Santa draw");
 
     let result = {
         let mut db = db.lock().await;
@@ -1630,9 +1641,12 @@ async fn run_auto_draw(http: &serenity::Http, db: &Mutex<rusqlite::Connection>, 
     };
 
     if dms.is_empty() {
+        info!(%guild_id, "Not enough participants for automatic Secret Santa draw");
         announce(http, &guild_id, channel_id, "There were not enough participants to draw Secret Santas. After more people register, an admin can run `/santa_shuffle` to try again.").await;
         return;
     }
+
+    info!(%guild_id, santas = dms.len(), "Drew Secret Santas, sending DMs");
 
     let guild_name = match guild_id.parse::<u64>() {
         Ok(id) => http
@@ -1660,13 +1674,15 @@ async fn run_auto_draw(http: &serenity::Http, db: &Mutex<rusqlite::Connection>, 
     )
     .await;
 
+    info!(%guild_id, failed = failed.len(), "Sent Secret Santa assignment DMs");
+
     let intro =
         "🎅 Secret Santas have been drawn! Check your DMs to see whose Santa you get to be!";
 
     let text = failed_dm_report(&failed)
         .map_or_else(|| intro.into(), |report| format!("{intro}\n{report}"));
 
-    announce(http, &guild_id, channel_id, &text).await;
+    announce(http, &guild_id, channel_id, &with_role_ping(role_id, &text)).await;
 }
 
 /// Sends one guild's Secret Santa gift reminders and announces any failed DMs.
@@ -1675,7 +1691,10 @@ async fn run_reminders(http: &serenity::Http, db: &Mutex<rusqlite::Connection>, 
         guild_id,
         channel_id,
         gift_at,
+        role_id,
     } = due;
+
+    info!(%guild_id, gift_at, "Running Secret Santa gift reminders");
 
     let result = {
         let db = db.lock().await;
@@ -1686,24 +1705,20 @@ async fn run_reminders(http: &serenity::Http, db: &Mutex<rusqlite::Connection>, 
     let dms = match result {
         Ok(dms) => dms,
         Err(e) => {
-            error!(?e, guild_id, "Secret Santa gift reminders failed");
+            error!(?e, %guild_id, "Secret Santa gift reminders failed");
             return;
         }
     };
 
     if dms.is_empty() {
         warn!(
-            guild_id,
+            %guild_id,
             "Secret Santa reminders were due, but no assignments were found"
         );
         return;
     }
 
-    info!(
-        guild_id,
-        santas = dms.len(),
-        "Sending Secret Santa gift reminders"
-    );
+    info!(%guild_id, santas = dms.len(), "Found Secret Santa assignments, sending gift reminders");
 
     let guild_name = match guild_id.parse::<u64>() {
         Ok(id) => http
@@ -1727,11 +1742,7 @@ async fn run_reminders(http: &serenity::Http, db: &Mutex<rusqlite::Connection>, 
     );
     let failed = send_assignment_dms(http, &guild_id, &guild_name, &intro, dms).await;
 
-    info!(
-        guild_id,
-        failed = failed.len(),
-        "Sent Secret Santa gift reminders"
-    );
+    info!(%guild_id, failed = failed.len(), "Sent Secret Santa gift reminders");
 
     let mut text = format!(
         "🎅 Reminder: Secret Santa gifts are due <t:{gift_at}:F> (<t:{gift_at}:R>)! Run `/santa_my_giftee` if you forgot who you're shopping for."
@@ -1740,7 +1751,7 @@ async fn run_reminders(http: &serenity::Http, db: &Mutex<rusqlite::Connection>, 
         let _ = write!(text, "\n{report}");
     }
 
-    announce(http, &guild_id, channel_id, &text).await;
+    announce(http, &guild_id, channel_id, &with_role_ping(role_id, &text)).await;
 }
 
 /// Checks for due Secret Santa draws and gift reminders once a minute and runs them.
@@ -2176,8 +2187,8 @@ mod tests {
         Assignment::insert(
             &conn,
             &Assignment {
-                participant_id: p1_id,
-                giftee_id: p2_id,
+                participant: p1_id,
+                giftee: p2_id,
             },
         )
         .unwrap();
@@ -2212,8 +2223,8 @@ mod tests {
         Assignment::insert(
             &conn,
             &Assignment {
-                participant_id: p1_id,
-                giftee_id: p2_id,
+                participant: p1_id,
+                giftee: p2_id,
             },
         )
         .unwrap();
@@ -2299,8 +2310,9 @@ mod tests {
         create_guild(&conn, Some(Utc::now().timestamp() - 600), None);
 
         let expected = [DueDraw {
-            guild_id: GUILD.to_string(),
-            channel_id: None,
+            guild: GUILD.to_string(),
+            channel: None,
+            role: None,
         }];
 
         assert_eq!(due_draws(&conn, Utc::now().timestamp()).unwrap(), expected);
@@ -2560,6 +2572,7 @@ mod tests {
             guild_id: GUILD.to_string(),
             channel_id: None,
             gift_at,
+            role_id: None,
         }];
 
         assert_eq!(due_reminders(&conn, now).unwrap(), expected);
@@ -2749,5 +2762,15 @@ mod tests {
         Guild::clear_role(&conn, GUILD).unwrap();
 
         assert_eq!(Guild::get(&conn, GUILD).unwrap().unwrap().role_id, None);
+    }
+
+    #[test]
+    fn role_ping_added_when_role_set() {
+        assert_eq!(with_role_ping(Some(42), "Hello"), "<@&42> Hello");
+    }
+
+    #[test]
+    fn role_ping_skipped_without_role() {
+        assert_eq!(with_role_ping(None, "Hello"), "Hello");
     }
 }

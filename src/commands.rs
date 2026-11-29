@@ -44,7 +44,7 @@ pub async fn age(
     Ok(())
 }
 
-/// Prints some information about `ProtoBot`
+/// Prints some information about ProtoBot
 #[poise::command(slash_command, prefix_command)]
 pub async fn about(ctx: Context<'_>) -> Result<(), Error> {
     let response = format!(

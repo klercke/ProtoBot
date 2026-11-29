@@ -35,6 +35,7 @@
         let
           toolchainFor = p: p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           craneLib = (inputs.crane.mkLib pkgs).overrideToolchain toolchainFor;
+          gitRev = inputs.self.shortRev or inputs.self.dirtyShortRev or "unknown";
 
           src = lib.fileset.toSource {
             root = ./.;
@@ -57,6 +58,7 @@
             // {
               inherit cargoArtifacts;
               doCheck = false;
+              PROTOBOT_GIT_REV = gitRev;
             }
           );
 
@@ -68,6 +70,7 @@
               inherit src;
               strictDeps = true;
               doCheck = false;
+              PROTOBOT_GIT_REV = gitRev;
             }
           ) { };
 

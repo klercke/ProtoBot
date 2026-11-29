@@ -1577,7 +1577,9 @@ fn failed_dm_report(failed: &[u64]) -> Option<String> {
         .collect::<Vec<_>>()
         .join(", ");
 
-    Some(format!("Failed to DM the following users: {failed_list}. Please ask them to ensure they have DMs enabled from server members."))
+    Some(format!(
+        "I couldn't DM {failed_list}. Run `/santa_my_giftee` in this server to see your giftee and turn on DMs from server members so you get reminders."
+    ))
 }
 
 /// Returns a Vec of `DueDraw`s representing all Guilds who have a Santa Drawing set to happen at or
@@ -2386,6 +2388,7 @@ mod tests {
         let report = failed_dm_report(&failed).unwrap();
         assert!(report.contains("<@1>"));
         assert!(report.contains("<@2>"));
+        assert!(report.contains("/santa_my_giftee"));
     }
 
     #[test]

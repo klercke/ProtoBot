@@ -349,8 +349,7 @@ pub async fn santa_create(
     // Validate details before sending messages
     if let Err(msg) = validate_details(budget.as_deref(), rules_url.as_deref()) {
         info!(%guild_id, user_id = %ctx.author().id, reason = %msg, "Rejected Secret Santa creation");
-        let r = poise::CreateReply::default().content(msg).ephemeral(true);
-        ctx.send(r).await?;
+        reply_private(ctx, msg).await?;
         return Ok(());
     }
 
@@ -371,20 +370,15 @@ pub async fn santa_create(
                 reason = %msg,
                 "Rejected Secret Santa creation"
             );
-            let r = poise::CreateReply::default().content(msg).ephemeral(true);
-            ctx.send(r).await?;
+            reply_private(ctx, msg).await?;
             return Ok(());
         }
     }
     if let Err(msg) = validate_order(draw_at, gift_at) {
         info!(%guild_id, user_id = %ctx.author().id, draw_at, gift_at, "Rejected Secret Santa creation with gift time before draw time");
-        let r = poise::CreateReply::default().content(msg).ephemeral(true);
-        ctx.send(r).await?;
+        reply_private(ctx, msg).await?;
         return Ok(());
     }
-
-    let response = "Initializing Secret Santa for this server...";
-    ctx.say(response).await?;
 
     // Get a database handle and lock connection
     let db = ctx.data().db.clone();
@@ -406,11 +400,14 @@ pub async fn santa_create(
 
     // Skip doing anything if guild already exists
     if guild_exists.is_some() {
-        ctx.say("A Secret Santa event already exists for this server!")
-            .await?;
+        let msg = "A Secret Santa event already exists for this server!";
+        reply_private(ctx, msg).await?;
         info!(%guild_id, "Secret Santa already exists, ignoring request");
         return Ok(());
     }
+
+    let response = "Initializing Secret Santa for this server...";
+    ctx.say(response).await?;
 
     // Create guild in Santa database
     let _id = Guild::create(
@@ -487,16 +484,13 @@ pub async fn santa_set_time(
 
     info!(%guild_id, user_id = %ctx.author().id, "Requested Secret Santa time update");
 
-    let _ = ctx.channel_id().broadcast_typing(&ctx).await;
-    ctx.defer_ephemeral().await?;
-
     let db = ctx.data().db.clone();
     let db = db.lock().await;
 
     let Some(mut guild) = Guild::get(&db, &guild_id)? else {
         info!(%guild_id, user_id = %ctx.author().id, "Tried to update Secret Santa times, but no event exists");
-        ctx.say("No Secret Santa event exists for this server! Run `/santa_create` first.")
-            .await?;
+        let msg = "No Secret Santa event exists for this server! Run `/santa_create` first.";
+        reply_private(ctx, msg).await?;
         return Ok(());
     };
 
@@ -520,7 +514,7 @@ pub async fn santa_set_time(
                 reason = %msg,
                 "Rejected Secret Santa time"
             );
-            ctx.say(msg).await?;
+            reply_private(ctx, msg).await?;
             return Ok(());
         }
     }
@@ -531,7 +525,7 @@ pub async fn santa_set_time(
     let new_gift = gift_at.map_or(guild.gifting_time, |ts| (ts != 0).then_some(ts));
     if let Err(msg) = validate_order(new_draw, new_gift) {
         info!(%guild_id, user_id = %ctx.author().id, draw_at = new_draw, gift_at = new_gift, "Rejected Secret Santa time with gift time before draw time");
-        ctx.say(msg).await?;
+        reply_private(ctx, msg).await?;
         return Ok(());
     }
 
@@ -544,10 +538,8 @@ pub async fn santa_set_time(
                 remind_hours = hours,
                 "Rejected Secret Santa reminder time"
             );
-            ctx.say(format!(
-                "Reminder hours must be between 0 and {MAX_REMINDER_HOURS}."
-            ))
-            .await?;
+            let msg = format!("Reminder hours must be between 0 and {MAX_REMINDER_HOURS}.");
+            reply_private(ctx, msg).await?;
             return Ok(());
         }
         guild.reminder_hours = hours;
@@ -561,6 +553,8 @@ pub async fn santa_set_time(
 
     let http = ctx.serenity_context().http.clone();
     let mut notes: Vec<String> = Vec::new();
+
+    ctx.defer().await?;
 
     // Update struct values and event times
     if let Some(ts) = draw_at {
@@ -683,13 +677,9 @@ pub async fn santa_set_details(
 
     info!(%guild_id, user_id = %ctx.author().id, "Requested Secret Santa details update");
 
-    let _ = ctx.channel_id().broadcast_typing(&ctx).await;
-    ctx.defer_ephemeral().await?;
-
     if let Err(msg) = validate_details(budget.as_deref(), rules_url.as_deref()) {
         info!(%guild_id, user_id = %ctx.author().id, reason = %msg, "Rejected Secret Santa details update");
-        let r = poise::CreateReply::default().content(msg).ephemeral(true);
-        ctx.send(r).await?;
+        reply_private(ctx, msg).await?;
         return Ok(());
     }
 
@@ -698,8 +688,8 @@ pub async fn santa_set_details(
 
     let Some(guild) = Guild::get(&db, &guild_id)? else {
         info!(%guild_id, user_id = %ctx.author().id, "Tried to update Secret Santa details, but no event exists");
-        ctx.say("No Secret Santa event exists for this server! Run `/santa_create` first.")
-            .await?;
+        let msg = "No Secret Santa event exists for this server! Run `/santa_create` first.";
+        reply_private(ctx, msg).await?;
         return Ok(());
     };
 
@@ -896,8 +886,8 @@ pub async fn santa_info(ctx: Context<'_>) -> Result<(), Error> {
     let db = db.lock().await;
 
     let Some(guild) = Guild::get(&db, &guild_id)? else {
-        ctx.say("No Secret Santa event exists for this server.")
-            .await?;
+        let msg = "No Secret Santa event exists for this server.";
+        reply_private(ctx, msg).await?;
         return Ok(());
     };
 
@@ -979,8 +969,8 @@ pub async fn santa_delete(ctx: Context<'_>) -> Result<(), Error> {
             user_id = %ctx.author().id,
             "Tried to delete Secret Santa, but no event exists"
         );
-        ctx.say("No Secret Santa event exists for this server.")
-            .await?;
+        let msg = "No Secret Santa event exists for this server.";
+        reply_private(ctx, msg).await?;
         return Ok(());
     };
 
@@ -1049,8 +1039,8 @@ pub async fn santa_register(
             %user_id,
             "Rejected Secret Santa registration with an invalid Steam URL"
         );
-        ctx.say("Invalid Steam profile URL. It should look like `https://steamcommunity.com/id/yourname` or `https://steamcommunity.com/profiles/12345678901234567`")
-            .await?;
+        let msg = "Invalid Steam profile URL. It should look like `https://steamcommunity.com/id/yourname` or `https://steamcommunity.com/profiles/12345678901234567`";
+        reply_private(ctx, msg).await?;
         return Ok(());
     }
 
@@ -1067,10 +1057,10 @@ pub async fn santa_register(
                 %user_id,
                 "User tried to register for Secret Santa, but no guild event exists"
             );
-            ctx.say(
-                "No Secret Santa event exists in this server. Ask an admin to run `/santa_create`.",
-            )
-            .await?;
+            let msg =
+                "No Secret Santa event exists in this server. Ask an admin to run `/santa_create`.";
+
+            reply_private(ctx, msg).await?;
             return Ok(());
         }
         RegistrationState::AlreadyDrawn => {
@@ -1079,8 +1069,8 @@ pub async fn santa_register(
                 %user_id,
                 "User tried to register for Secret Santa, but guild has already drawn"
             );
-            ctx.say("Sorry, your server has already drawn Secret Santas this year. Contact a server admin if you think this is a mistake.")
-                .await?;
+            let msg = "Sorry, your server has already drawn Secret Santas this year. Contact a server admin if you think this is a mistake.";
+            reply_private(ctx, msg).await?;
             return Ok(());
         }
         RegistrationState::PastDeadline => {
@@ -1089,8 +1079,8 @@ pub async fn santa_register(
                 %user_id,
                 "User tried to register for Secret Santa, but guild registration deadline has already passed"
             );
-            ctx.say("Sorry, your server's Secret Santa registration deadline has passed. Contact a server admin if you think this is a mistake.")
-                .await?;
+            let msg = "Sorry, your server's Secret Santa registration deadline has passed. Contact a server admin if you think this is a mistake.";
+            reply_private(ctx, msg).await?;
             return Ok(());
         }
     }
@@ -1102,8 +1092,8 @@ pub async fn santa_register(
             %user_id,
             "User tried to register for Secret Santa, but was already registered"
         );
-        ctx.say("You are already registered for Secret Santa in this server!")
-            .await?;
+        let msg = "You are already registered for Secret Santa in this server!";
+        reply_private(ctx, msg).await?;
         return Ok(());
     }
 
@@ -1169,8 +1159,8 @@ pub async fn santa_list(ctx: Context<'_>) -> Result<(), Error> {
     };
 
     if participants.is_empty() {
-        ctx.say("No participants registered for Secret Santa.")
-            .await?;
+        let msg = "No participants registered for Secret Santa.";
+        reply_private(ctx, msg).await?;
         return Ok(());
     }
 
@@ -1215,8 +1205,8 @@ pub async fn santa_unregister(ctx: Context<'_>) -> Result<(), Error> {
                 %user_id,
                 "User tried to unregister from Secret Santa, but no guild event exists"
             );
-            ctx.say("No Secret Santa event exists in this server, so there's nothing to leave.")
-                .await?;
+            let msg = "No Secret Santa event exists in this server, so there's nothing to leave.";
+            reply_private(ctx, msg).await?;
             return Ok(());
         }
         RegistrationState::AlreadyDrawn => {
@@ -1225,8 +1215,8 @@ pub async fn santa_unregister(ctx: Context<'_>) -> Result<(), Error> {
                 %user_id,
                 "User tried to unregister from Secret Santa, but guild has already drawn"
             );
-            ctx.say("Sorry, your server has already drawn Secret Santas this year. Contact a server admin if you need to withdraw from the event.")
-                .await?;
+            let msg = "Sorry, your server has already drawn Secret Santas this year. Contact a server admin if you need to withdraw from the event.";
+            reply_private(ctx, msg).await?;
             return Ok(());
         }
         RegistrationState::PastDeadline => {
@@ -1235,8 +1225,8 @@ pub async fn santa_unregister(ctx: Context<'_>) -> Result<(), Error> {
                 %user_id,
                 "User tried to unregister from Secret Santa, but guild registration deadline has already passed"
             );
-            ctx.say("Sorry, your server's Secret Santa registration deadline has passed. Contact a server admin if you need to withdraw from the event.")
-                .await?;
+            let msg = "Sorry, your server's Secret Santa registration deadline has passed. Contact a server admin if you need to withdraw from the event.";
+            reply_private(ctx, msg).await?;
             return Ok(());
         }
     }
@@ -1257,7 +1247,8 @@ pub async fn santa_unregister(ctx: Context<'_>) -> Result<(), Error> {
             %user_id,
             "User tried to unregister from Secret Santa, but was not registered"
         );
-        ctx.say("You were not registered for Secret Santa.").await?;
+        let msg = "You were not registered for Secret Santa.";
+        reply_private(ctx, msg).await?;
         return Ok(());
     }
 
@@ -1321,8 +1312,8 @@ pub async fn santa_shuffle(
             user_id = %ctx.author().id,
             "User tried to shuffle after guild was already shuffled"
         );
-        let r = poise::CreateReply::default().content("This server has already had its Secret Santas assigned. If you want to re-assign, re-run the command with `force: True`").ephemeral(true);
-        ctx.send(r).await?;
+        let msg = "This server has already had its Secret Santas assigned. If you want to re-assign, re-run the command with `force: True`";
+        reply_private(ctx, msg).await?;
         return Ok(());
     }
 
@@ -1340,8 +1331,8 @@ pub async fn santa_shuffle(
             user_id = %ctx.author().id,
             "Rejected Secret Santa shuffle with too few participants"
         );
-        ctx.say("Not enough participants to shuffle Secret Santa (need at least 2).")
-            .await?;
+        let msg = "Not enough participants to shuffle Secret Santa (need at least 2).";
+        reply_private(ctx, msg).await?;
         return Ok(());
     }
 
@@ -1371,10 +1362,7 @@ pub async fn santa_shuffle(
     .await;
 
     if let Some(report) = failed_dm_report(&failed) {
-        let r = poise::CreateReply::default()
-            .content(report)
-            .ephemeral(true);
-        ctx.send(r).await?;
+        ctx.say(report).await?;
     }
 
     info!(%guild_id, "Secret Santa shuffle completed");
@@ -1416,8 +1404,7 @@ pub async fn santa_my_giftee(ctx: Context<'_>) -> Result<(), Error> {
     };
     debug!(%guild_id, %user_id, has_giftee = giftee_found, drawn, "Answered Secret Santa giftee request");
 
-    let r = poise::CreateReply::default().content(msg).ephemeral(true);
-    ctx.send(r).await?;
+    reply_private(ctx, msg).await?;
 
     Ok(())
 }
@@ -1725,6 +1712,13 @@ async fn announce(http: &serenity::Http, guild_id: &str, channel_id: Option<u64>
 /// Puts a role mention in front of an announcement if the server has a Secret Santa role.
 fn with_role_ping(role_id: Option<u64>, text: &str) -> String {
     role_id.map_or_else(|| text.to_string(), |id| format!("<@&{id}> {text}"))
+}
+
+/// Replies with a message only the person who ran the command can see.
+async fn reply_private(ctx: Context<'_>, msg: impl Into<String>) -> Result<(), Error> {
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
+    Ok(())
 }
 
 /// Runs one guild's automatic Secret Santa draw and announces the result.

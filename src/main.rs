@@ -24,12 +24,41 @@ type Context<'a> = poise::Context<'a, BotData, Error>;
 // TODO: Make this a config option
 pub static SQLITE_DB_PATH: &str = "data/protobot.sqlite3";
 
-// Release codename, set in the release PR for each minor/major release
+// Release codename.
+// Set on `main` early in development for each major or minor release.
 pub static CODENAME: &str = include_str!("../CODENAME");
 
 // Custom data to pass to command functions
 pub struct BotData {
     pub db: Arc<Mutex<Connection>>,
+}
+
+/// Builds the version label shown in the bot status and `/about`.
+/// Preview builds show the next minor version, since `CODENAME` is set early for it.
+/// Builds without a commit, like a local `cargo run`, count as dev builds.
+fn version_label(instance: Option<&str>, rev: Option<&str>) -> String {
+    match (instance, rev) {
+        (Some("preview"), Some(rev)) => {
+            let minor = env!("CARGO_PKG_VERSION_MINOR")
+                .parse::<u64>()
+                .unwrap_or_default();
+            format!(
+                "Preview v{}.{}-{rev}",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                minor + 1
+            )
+        }
+        (Some("dev"), Some(rev)) => format!("Dev-{rev}"),
+        (_, None) => "Dev".to_string(),
+        _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+/// Returns the version label for this running instance.
+#[must_use]
+pub fn current_version_label() -> String {
+    let instance = std::env::var("PROTOBOT_ENV").ok();
+    version_label(instance.as_deref(), option_env!("PROTOBOT_GIT_REV"))
 }
 
 /// Sets up stdout and rolling JSON file logging.
@@ -191,13 +220,10 @@ async fn event_handler(
             );
 
             // Set Discord status for the bot
-            let bot_status_message = format!(
-                "ProtoBot v{}: {}!",
-                env!("CARGO_PKG_VERSION"),
-                CODENAME.trim()
-            );
+            let version = current_version_label();
+            let bot_status_message = format!("ProtoBot {version}: {}!", CODENAME.trim());
             ctx.set_activity(Some(ActivityData::custom(&bot_status_message)));
-            info!("Set bot status to \"{}\"", bot_status_message);
+            info!(%version, status = %bot_status_message, "Set bot status");
         }
         serenity::FullEvent::Message { new_message } => {
             // Tell the bot to ignore its own messages (to prevent loops)
@@ -260,4 +286,39 @@ async fn event_handler(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_label_production() {
+        assert_eq!(
+            version_label(None, Some("cafebabe")),
+            format!("v{}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn version_label_preview_shows_next_minor() {
+        let minor: u64 = env!("CARGO_PKG_VERSION_MINOR").parse().unwrap();
+        let expected = format!(
+            "Preview v{}.{}-deadbeef",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            minor + 1
+        );
+
+        assert_eq!(version_label(Some("preview"), Some("deadbeef")), expected);
+    }
+
+    #[test]
+    fn version_label_dev_with_rev() {
+        assert_eq!(version_label(Some("dev"), Some("c0ffee")), "Dev-c0ffee");
+    }
+
+    #[test]
+    fn version_label_dev_without_rev() {
+        assert_eq!(version_label(Some("preview"), None), "Dev");
+    }
 }

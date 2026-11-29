@@ -22,11 +22,15 @@ jobs:
       - name: Compare with last release
         run: |
           version=$(jq -r '."."' .release-please-manifest.json)
+          last=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*')
           if [ "${version##*.}" != "0" ]; then
+            if ! git diff --quiet "$last" HEAD -- CODENAME; then
+              echo "::error file=CODENAME::Patch release $version can't change CODENAME. Restore it from $last before merging."
+              exit 1
+            fi
             echo "Patch release $version, codename carries over: $(head -n1 CODENAME)"
             exit 0
           fi
-          last=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*')
           if git diff --quiet "$last" HEAD -- CODENAME; then
             echo "::error file=CODENAME::CODENAME is unchanged since $last. Name v$version before merging."
             exit 1

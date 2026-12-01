@@ -51,8 +51,15 @@
     {
       // Toolchain bumps can bring new clippy lints, so keep them on their own
       matchManagers: ["rust-toolchain"],
-      groupName: null,
-      groupSlug: null,
+      groupName: "rust toolchain",
+      groupSlug: "rust-toolchain",
+      automerge: false,
+    },
+    {
+      matchManagers: ["nix"],
+      matchDepNames: ["rust-overlay"],
+      groupName: "rust toolchain",
+      groupSlug: "rust-toolchain",
       automerge: false,
     },
   ],

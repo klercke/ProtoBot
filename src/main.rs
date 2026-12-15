@@ -344,6 +344,7 @@ mod tests {
     fn version_label_dev_without_rev() {
         assert_eq!(version_label(Some("preview"), None), "Dev");
     }
+
     #[test]
     fn dad_joke_plain() {
         assert_eq!(dad_joke_target("I'm hungry"), Some("hungry".to_string()));

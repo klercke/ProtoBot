@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.12.1](https://github.com/klercke/ProtoBot/compare/v0.12.0...v0.12.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **dad:** ignore dad joke trigger inside links ([3af175b](https://github.com/klercke/ProtoBot/commit/3af175b8063fef68bfddf1c93567db20e058d305))
+* **deps:** update serde_json for RUSTSEC-2026-0649, 0650 and 0659 ([#168](https://github.com/klercke/ProtoBot/issues/168)) ([26eef2e](https://github.com/klercke/ProtoBot/commit/26eef2ea86deab6126c36988685131221b0bd9dd))
+
+
+### Performance
+
+* **dad:** compile dad joke regex once ([3af175b](https://github.com/klercke/ProtoBot/commit/3af175b8063fef68bfddf1c93567db20e058d305))
+
 ## [0.12.0](https://github.com/klercke/ProtoBot/compare/v0.11.0...v0.12.0) (2026-11-29)
 
 

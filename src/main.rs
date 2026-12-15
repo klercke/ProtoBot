@@ -9,7 +9,11 @@ use poise::serenity_prelude::{self as serenity, ActivityData};
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 use regex::Regex;
 use rusqlite::Connection;
-use std::{env, fs::create_dir_all, sync::Arc};
+use std::{
+    env,
+    fs::create_dir_all,
+    sync::{Arc, LazyLock},
+};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -206,6 +210,25 @@ async fn main() {
     debug!("Client stopped.");
 }
 
+/// Matches "I'm", "Im" or "I am" and captures what follows, up to punctuation or a newline.
+static DAD_JOKE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\b|^)(?:i['´`‘’]?m|i am)\b(.+?)(?:[\n.,;!?]|$)")
+        .expect("dad joke regex is valid")
+});
+
+/// Matches links, including ones wrapped in <> to hide the embed.
+static LINK_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<?https?://\S+").expect("link regex is valid"));
+
+/// Finds what follows "I'm" in a message, for a dad joke.
+/// Links are removed first, so "im" inside a URL doesn't count.
+fn dad_joke_target(content: &str) -> Option<String> {
+    let without_links = LINK_REGEX.replace_all(content, " ");
+    let caps = DAD_JOKE_REGEX.captures(&without_links)?;
+    let target = caps.get(1)?.as_str().trim();
+    (!target.is_empty()).then(|| target.to_string())
+}
+
 async fn event_handler(
     ctx: &serenity::Context,
     event: &serenity::FullEvent,
@@ -233,10 +256,6 @@ async fn event_handler(
             }
 
             // Hi x, I'm dad!
-            // This will capture any text after "i am", "i'm", or "im", stopping the capture on punctuation or a newline
-            let im_dad_regex =
-                Regex::new(r"(?i)(?:\b|^)(?:i['´`‘’]?m|i am)\b(.+?)(?:[\n.,;!?]|$)")?;
-
             // Dad jokes have a 1 in dad_joke_chance chance of occurring, with a 100% chance on
             // Father's day
             let dad_joke_chance = match holidays::current_holiday() {
@@ -246,14 +265,18 @@ async fn event_handler(
 
             let mut dad_joke_rng = SmallRng::from_entropy();
             if dad_joke_rng.gen_range(1..=dad_joke_chance) == 1 {
-                if let Some(caps) = im_dad_regex.captures(&new_message.content) {
-                    let captured_text = caps.get(1).map_or("", |m| m.as_str().trim());
-                    info!("Found dad joke: I'm {}", captured_text);
-                    if captured_text.to_lowercase() == "dad" {
+                if let Some(target) = dad_joke_target(&new_message.content) {
+                    info!(
+                        guild_id = ?new_message.guild_id,
+                        channel_id = %new_message.channel_id,
+                        message_id = %new_message.id,
+                        "Replying with a dad joke"
+                    );
+                    if target.eq_ignore_ascii_case("dad") {
                         new_message.reply(ctx, "Whatever you say, champ 😉").await?;
                     } else {
                         new_message
-                            .reply(ctx, format!("Hi {captured_text}, I'm dad!"))
+                            .reply(ctx, format!("Hi {target}, I'm dad!"))
                             .await?;
                     }
                 }
@@ -320,5 +343,40 @@ mod tests {
     #[test]
     fn version_label_dev_without_rev() {
         assert_eq!(version_label(Some("preview"), None), "Dev");
+    }
+    #[test]
+    fn dad_joke_plain() {
+        assert_eq!(dad_joke_target("I'm hungry"), Some("hungry".to_string()));
+    }
+
+    #[test]
+    fn dad_joke_stops_at_punctuation() {
+        assert_eq!(dad_joke_target("I'm tired, bye"), Some("tired".to_string()));
+    }
+
+    #[test]
+    fn dad_joke_ignores_links() {
+        assert_eq!(
+            dad_joke_target("https://tenor.com/view/im-fine-gif-123"),
+            None
+        );
+    }
+
+    #[test]
+    fn dad_joke_ignores_hidden_embed_links() {
+        assert_eq!(dad_joke_target("<https://example.com/im/test>"), None);
+    }
+
+    #[test]
+    fn dad_joke_after_link() {
+        assert_eq!(
+            dad_joke_target("look https://x.com/im-here I'm tired"),
+            Some("tired".to_string())
+        );
+    }
+
+    #[test]
+    fn dad_joke_ignores_im_inside_words() {
+        assert_eq!(dad_joke_target("time to go"), None);
     }
 }

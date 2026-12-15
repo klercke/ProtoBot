@@ -70,4 +70,7 @@ jobs:
           TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
           gh release upload "$TAG" protobot-x86_64-linux protobot-x86_64-linux.sha256 --clobber
-          gh release edit "$TAG" --title "$TAG: $(head -n1 CODENAME)"
+          # Patch releases keep the plain tag as their title
+          if [ "${TAG##*.}" = "0" ]; then
+            gh release edit "$TAG" --title "$TAG: $(head -n1 CODENAME)"
+          fi

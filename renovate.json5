@@ -63,7 +63,7 @@
   // Security fixes: weekly, separate PRs, and shown in the changelog
   osvVulnerabilityAlerts: true,
   vulnerabilityAlerts: {
-    schedule: ["* 0-5 * * 1"],
+    schedule: ["* * * * 1"],
     minimumReleaseAge: null,
     semanticCommitType: "fix",
     automerge: true,

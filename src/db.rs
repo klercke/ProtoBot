@@ -40,6 +40,9 @@ pub fn migrate(conn: &mut Connection) -> Result<(), Error> {
         return Ok(());
     }
 
+    // Back up the existing file database before applying pending migrations.
+    backup_database(conn, current)?;
+
     // Disable foreign key enforcement to avoid deletion cascades
     conn.pragma_update(None, "foreign_keys", false)?;
 
@@ -50,6 +53,36 @@ pub fn migrate(conn: &mut Connection) -> Result<(), Error> {
     conn.pragma_update(None, "foreign_keys", true)?;
 
     result
+}
+
+fn has_user_tables(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    conn.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1",
+    )?
+    .exists([])
+}
+
+fn backup_database(conn: &Connection, current: usize) -> Result<(), Error> {
+    let Some(db_path) = conn.path().filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+
+    if current == 0 && !has_user_tables(conn)? {
+        return Ok(());
+    }
+
+    let backup_path = format!("{db_path}.v{current}.bak");
+
+    conn.execute("VACUUM INTO ?1", [&backup_path])
+        .map_err(|err| format!("Failed to back up database to {backup_path}: {err}"))?;
+
+    info!(
+        path = %backup_path,
+        version = current,
+        "Backed up database before migration"
+    );
+
+    Ok(())
 }
 
 fn apply_pending(conn: &mut Connection, current: usize) -> Result<(), Error> {
@@ -216,5 +249,182 @@ mod tests {
             ("123", "1", 0),
         )
         .unwrap();
+    }
+
+    struct TempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "protobot-db-test-{name}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn file(&self, name: &str) -> std::path::PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn migrate_to(conn: &mut Connection, target: usize) {
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn.transaction().unwrap();
+        for sql in MIGRATIONS.iter().take(target) {
+            tx.execute_batch(sql).unwrap();
+        }
+        tx.pragma_update(None, "user_version", target).unwrap();
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+    }
+
+    #[test]
+    fn file_migration_creates_readable_backup() {
+        let dir = TempDir::new("backup");
+        let db_path = dir.file("protobot.sqlite3");
+        let old_version = MIGRATIONS.len() - 1;
+        let backup_path = dir.file(&format!("protobot.sqlite3.v{old_version}.bak"));
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        migrate_to(&mut conn, old_version);
+        conn.execute("INSERT INTO santa_guilds (guild_id) VALUES (?1)", ["123"])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO santa_participants (guild_id, user_id, registered_at) VALUES (?1, ?2, ?3)",
+            ("123", "42", 100),
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        assert!(backup_path.exists());
+
+        let backup_conn = Connection::open(&backup_path).unwrap();
+        assert_eq!(version(&backup_conn), old_version);
+
+        let user_id: String = backup_conn
+            .query_row(
+                "SELECT user_id FROM santa_participants WHERE guild_id = ?1",
+                ["123"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(user_id, "42");
+    }
+
+    #[test]
+    fn up_to_date_file_database_skips_backup() {
+        let dir = TempDir::new("up_to_date");
+        let db_path = dir.file("protobot.sqlite3");
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        migrate(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+
+        let bak_files: Vec<_> = std::fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "bak"))
+            .collect();
+        assert!(bak_files.is_empty());
+    }
+
+    #[test]
+    fn fresh_file_database_skips_backup() {
+        let dir = TempDir::new("fresh");
+        let db_path = dir.file("protobot.sqlite3");
+        let v0_backup = dir.file("protobot.sqlite3.v0.bak");
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        migrate(&mut conn).unwrap();
+
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        assert!(!v0_backup.exists());
+    }
+
+    #[test]
+    fn legacy_unversioned_file_database_creates_v0_backup() {
+        let dir = TempDir::new("legacy_v0");
+        let db_path = dir.file("protobot.sqlite3");
+        let backup_path = dir.file("protobot.sqlite3.v0.bak");
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(
+            r"
+                CREATE TABLE santa_guilds (
+                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id            TEXT NOT NULL UNIQUE,
+                    draw_at             INTEGER,
+                    gift_at             INTEGER,
+                    created_at          INTEGER,
+                    drawing_event_id    INTEGER,
+                    gifting_event_id    INTEGER
+                );
+                CREATE TABLE santa_participants (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id        TEXT NOT NULL REFERENCES santa_guilds(id) ON DELETE CASCADE,
+                    user_id         TEXT NOT NULL,
+                    registered_at   INTEGER NOT NULL,
+                    steam           TEXT,
+                    UNIQUE (guild_id, user_id)
+                );
+                CREATE TABLE santa_assignments (
+                    participant_id  INTEGER NOT NULL REFERENCES santa_participants(id) ON DELETE CASCADE,
+                    giftee_id       INTEGER NOT NULL REFERENCES santa_participants(id) ON DELETE CASCADE,
+                    PRIMARY KEY (participant_id)
+                );
+            ",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO santa_guilds (guild_id) VALUES (?1)", ["777"])
+            .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        assert!(backup_path.exists());
+
+        let backup_conn = Connection::open(&backup_path).unwrap();
+        assert_eq!(version(&backup_conn), 0);
+        let guild_id: String = backup_conn
+            .query_row("SELECT guild_id FROM santa_guilds", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(guild_id, "777");
+    }
+
+    #[test]
+    fn backup_failure_aborts_migration() {
+        let dir = TempDir::new("backup_failure");
+        let db_path = dir.file("protobot.sqlite3");
+        let old_version = MIGRATIONS.len() - 1;
+        let backup_path = dir.file(&format!("protobot.sqlite3.v{old_version}.bak"));
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        migrate_to(&mut conn, old_version);
+
+        // Pre-creating the target path forces VACUUM INTO to fail.
+        std::fs::write(&backup_path, b"existing backup").unwrap();
+
+        let err = migrate(&mut conn).unwrap_err();
+        assert!(
+            err.to_string().contains(&backup_path.display().to_string()),
+            "unexpected error: {err}"
+        );
+        assert_eq!(version(&conn), old_version);
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"existing backup");
     }
 }
